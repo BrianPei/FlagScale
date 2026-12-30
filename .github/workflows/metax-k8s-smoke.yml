@@ -1,0 +1,100 @@
+name: MetaX isolated K8s smoke
+on:
+  push:
+    branches: ['ci/metax-k8s-smoke-20261230-86de3c0']
+    paths: ['.github/workflows/metax-k8s-smoke.yml']
+permissions: {}
+jobs:
+  smoke:
+    runs-on: flagscale-metax-c550-gpu2-k8s
+    timeout-minutes: 12
+    container:
+      image: harbor.baai.ac.cn/flagos-dev/flagscale:0a6cc4b-metax-train-dev
+      volumes:
+        - /mnt/airs-business/cicd/baai_datasets:/home/gitlab-runner/data:ro
+        - /mnt/airs-business/cicd/baai_tokenizers:/home/gitlab-runner/tokenizers:ro
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Inventory before any device masking
+        run: |
+          mx-smi || true
+          df -h /dev/shm || true
+          /opt/conda/bin/python -u - <<'PY'
+          import torch
+          n = torch.cuda.device_count()
+          print("torch", torch.__version__, "visible devices", n)
+          assert n == 2, n
+          for i in range(n):
+              x = torch.ones(1024, device=f"cuda:{i}")
+              assert x.sum().item() == 1024
+              print("compute OK", i, torch.cuda.get_device_name(i))
+          PY
+      - name: Qwen3 dataset and tokenizer read checks
+        if: ${{ !cancelled() }}
+        run: |
+          /opt/conda/bin/python -u - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path('/home/gitlab-runner')
+          errors = []
+          def probe(p):
+              with p.open('rb') as f:
+                  assert f.read(4096)
+                  f.seek(-1, 2)
+                  assert f.read(1)
+          for d in ['data','tokenizers']:
+              print(d,'mountpoint',os.path.ismount(root/d))
+          for ext in ['bin','idx']:
+              try:
+                  probe(root / f'data/pile_wikipedia_demo/pile_wikipedia_demo.{ext}')
+                  print(ext, 'read OK')
+              except Exception as e:
+                  errors.append((ext, type(e).__name__))
+          try:
+              tok = root / 'tokenizers/qwentokenizer'
+              files = [p for p in tok.iterdir() if p.is_file() and p.suffix in ('.json','.txt','.model','.tiktoken')]
+              assert files
+              for p in files:
+                  probe(p)
+              print('qwentokenizer readable assets', len(files))
+          except Exception as e:
+              errors.append(('tokenizer',type(e).__name__))
+          assert not errors, errors
+          PY
+      - name: Shared memory cross-process write and read
+        if: ${{ !cancelled() }}
+        run: |
+          /opt/conda/bin/python -u - <<'PY'
+          import os, tempfile, subprocess, sys
+          v = os.statvfs('/dev/shm')
+          print("shm total/free MiB",v.f_blocks*v.f_frsize//2**20,v.f_bavail*v.f_frsize//2**20)
+          assert v.f_bavail*v.f_frsize >= 16*2**20
+          with tempfile.NamedTemporaryFile(dir='/dev/shm') as f:
+              f.write(b'x' * (8*2**20))
+              f.flush()
+              subprocess.run([sys.executable, '-c', "import sys; assert open(sys.argv[1],'rb').read()==b'x'*(8*2**20)", f.name],check=True)
+          print('shm 8 MiB cross-process OK')
+          PY
+      - name: Two C550 ranks NCCL all-reduce
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: |
+          cat > /tmp/metax_smoke.py <<'PY'
+          import os, torch
+          import torch.distributed as dist
+          from datetime import timedelta
+          r = int(os.environ['LOCAL_RANK'])
+          assert int(os.environ['WORLD_SIZE']) == 2 and torch.cuda.device_count() == 2
+          torch.cuda.set_device(r)
+          dist.init_process_group('nccl',timeout=timedelta(seconds=90))
+          try:
+              x = torch.tensor([float(r+1)],device=f'cuda:{r}')
+              dist.all_reduce(x)
+              print(f"rank={r} device={torch.cuda.current_device()} sum={x.item()}",flush=True)
+              assert x.item() == 3.0
+          finally:
+              dist.destroy_process_group()
+          PY
+          /opt/conda/bin/python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 /tmp/metax_smoke.py
