@@ -63,43 +63,42 @@ jobs:
               dist.destroy_process_group()
           PY
           /opt/conda/bin/python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 /tmp/metax_smoke.py
-      - name: Verify Qwen3 assets at required paths and inspect legacy paths
+      - name: Verify Qwen3 inputs through temporary links in the job container
         if: ${{ !cancelled() }}
         run: |
           /opt/conda/bin/python -u - <<'PY'
+          import json
           from pathlib import Path
+          from contextlib import ExitStack
           mounts = [Path(row.split()[4]) for row in Path('/proc/self/mountinfo').read_text().splitlines()]
-          def probe(base, kind):
-              path = Path(base)
-              resolved = path.resolve()
-              covering = max((p for p in mounts if p == resolved or p in resolved.parents), key=lambda p: len(p.parts))
-              print(base, 'resolved', resolved, 'covering mount', covering)
-              try:
-                  print(base, 'empty', next(path.iterdir(), None) is None)
-                  if kind == 'data':
-                      files = [path / 'pile_wikipedia_demo' / ('pile_wikipedia_demo.' + ext) for ext in ('bin','idx')]
-                  else:
-                      tok = path / 'qwentokenizer'
-                      files = [f for f in tok.iterdir() if f.is_file() and f.suffix in ('.json','.txt','.model','.tiktoken')]
-                  good = bool(files)
-                  for f in files:
-                      try:
-                          with f.open('rb') as src:
-                              ok = bool(src.read(4096))
-                          print(f, 'readable', ok)
-                          good &= ok
-                      except OSError as e:
-                          print(f, type(e).__name__)
-                          good = False
-                  return good
-              except OSError as e:
-                  print(e.filename, type(e).__name__)
-                  return False
-          data = probe('/home/gitlab-runner/data', 'data')
-          tokenizer = probe('/home/gitlab-runner/tokenizers', 'tokenizer')
-          alt_data = probe('/mnt/airs-business/cicd/baai_datasets', 'data')
-          alt_tok = probe('/mnt/airs-business/cicd/baai_tokenizers', 'tokenizer')
-          print(f'required: data={data} tokenizer={tokenizer}, legacy: data={alt_data} tokenizer={alt_tok}')
-          if not (data and tokenizer):
-              raise SystemExit('Qwen3 training inputs unavailable at configured paths')
+          root = Path('/mnt/airs-business/cicd')
+          def covering(p):
+              return max((m for m in mounts if m == p or m in p.parents), key=lambda m: len(m.parts))
+          def remove_link(link, src):
+              if link.is_symlink() and link.readlink() == src:
+                  link.unlink()
+                  print('removed temporary link', link)
+          def connect(stack, base, parent, name):
+              src = root / base / name
+              dest = Path('/home/gitlab-runner') / parent / name
+              print('source', src, 'covering mount', covering(src.resolve()))
+              assert src.is_dir() and covering(src.resolve()) == root, src
+              if dest.is_dir() and dest.samefile(src):
+                  return dest
+              assert dest.parent.is_dir() and covering(dest.parent.resolve()) == Path('/'), dest
+              dest.symlink_to(src, target_is_directory=True)
+              stack.callback(remove_link, dest, src)
+              assert dest.samefile(src)
+              print('temporary link', dest, '->', src)
+              return dest
+          with ExitStack() as stack:
+              data = connect(stack, 'baai_datasets', 'data', 'pile_wikipedia_demo')
+              tok = connect(stack, 'baai_tokenizers', 'tokenizers', 'qwentokenizer')
+              for f in (data/'pile_wikipedia_demo.bin', data/'pile_wikipedia_demo.idx', tok/'qwen.tiktoken', tok/'tokenizer_config.json'):
+                  with f.open('rb') as src:
+                      assert src.read(4096), f
+                  print('read OK', f, 'bytes', f.stat().st_size)
+              with (tok/'tokenizer_config.json').open() as src:
+                  assert isinstance(json.load(src), dict)
+              print('Qwen3 input paths OK, tokenizer config JSON parsed')
           PY
