@@ -28,19 +28,6 @@ jobs:
               assert x.sum().item() == 1024
               print("compute OK", i, torch.cuda.get_device_name(i))
           PY
-      - name: Check predefined data paths without old mounts
-        if: ${{ !cancelled() }}
-        run: |
-          /opt/conda/bin/python -u - <<'PY'
-          from pathlib import Path
-          import os
-          for base in ['/home/gitlab-runner/data','/home/gitlab-runner/tokenizers','/mnt/airs-business/cicd/baai_datasets','/mnt/airs-business/cicd/baai_tokenizers','/flagcicd/model']:
-              print(base,'exists',Path(base).is_dir(),'mountpoint',os.path.ismount(base))
-          for path in ['/home/gitlab-runner/data/pile_wikipedia_demo/pile_wikipedia_demo.bin','/home/gitlab-runner/data/pile_wikipedia_demo/pile_wikipedia_demo.idx','/home/gitlab-runner/tokenizers/qwentokenizer/tokenizer.json']:
-              try:
-                  with open(path,'rb') as f: print(path,'readable',bool(f.read(4096)))
-              except OSError as e: print(path, type(e).__name__)
-          PY
       - name: Shared memory cross-process write and read
         if: ${{ !cancelled() }}
         run: |
@@ -76,25 +63,43 @@ jobs:
               dist.destroy_process_group()
           PY
           /opt/conda/bin/python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 /tmp/metax_smoke.py
-  tokenizer:
-    needs: smoke
-    if: ${{ !cancelled() }}
-    runs-on: flagscale-metax-c550-gpu2-k8s
-    timeout-minutes: 8
-    container:
-      image: harbor.baai.ac.cn/flagos-dev/flagscale:0a6cc4b-metax-train-dev
-      volumes:
-        - /mnt/airs-business/cicd/baai_tokenizers:/home/gitlab-runner/tokenizers:ro
-    steps:
-      - name: Read Qwen tokenizer files only
-        shell: bash
+      - name: Verify Qwen3 assets at required paths and inspect legacy paths
+        if: ${{ !cancelled() }}
         run: |
           /opt/conda/bin/python -u - <<'PY'
           from pathlib import Path
-          p = Path('/home/gitlab-runner/tokenizers/qwentokenizer')
-          files = [f for f in p.iterdir() if f.is_file() and f.suffix in ('.json','.txt','.model','.tiktoken')]
-          assert files
-          for f in files:
-              with f.open('rb') as src: assert src.read(4096)
-          print('tokenizer readable assets',len(files))
+          mounts = [Path(row.split()[4]) for row in Path('/proc/self/mountinfo').read_text().splitlines()]
+          def probe(base, kind):
+              path = Path(base)
+              resolved = path.resolve()
+              covering = max((p for p in mounts if p == resolved or p in resolved.parents), key=lambda p: len(p.parts))
+              print(base, 'resolved', resolved, 'covering mount', covering)
+              try:
+                  print(base, 'empty', next(path.iterdir(), None) is None)
+                  if kind == 'data':
+                      files = [path / 'pile_wikipedia_demo' / ('pile_wikipedia_demo.' + ext) for ext in ('bin','idx')]
+                  else:
+                      tok = path / 'qwentokenizer'
+                      files = [f for f in tok.iterdir() if f.is_file() and f.suffix in ('.json','.txt','.model','.tiktoken')]
+                  good = bool(files)
+                  for f in files:
+                      try:
+                          with f.open('rb') as src:
+                              ok = bool(src.read(4096))
+                          print(f, 'readable', ok)
+                          good &= ok
+                      except OSError as e:
+                          print(f, type(e).__name__)
+                          good = False
+                  return good
+              except OSError as e:
+                  print(e.filename, type(e).__name__)
+                  return False
+          data = probe('/home/gitlab-runner/data', 'data')
+          tokenizer = probe('/home/gitlab-runner/tokenizers', 'tokenizer')
+          alt_data = probe('/mnt/airs-business/cicd/baai_datasets', 'data')
+          alt_tok = probe('/mnt/airs-business/cicd/baai_tokenizers', 'tokenizer')
+          print(f'required: data={data} tokenizer={tokenizer}, legacy: data={alt_data} tokenizer={alt_tok}')
+          if not (data and tokenizer):
+              raise SystemExit('Qwen3 training inputs unavailable at configured paths')
           PY
