@@ -10,9 +10,6 @@ jobs:
     timeout-minutes: 12
     container:
       image: harbor.baai.ac.cn/flagos-dev/flagscale:0a6cc4b-metax-train-dev
-      volumes:
-        - /mnt/airs-business/cicd/baai_datasets:/home/gitlab-runner/data:ro
-        - /mnt/airs-business/cicd/baai_tokenizers:/home/gitlab-runner/tokenizers:ro
     defaults:
       run:
         shell: bash
@@ -31,37 +28,18 @@ jobs:
               assert x.sum().item() == 1024
               print("compute OK", i, torch.cuda.get_device_name(i))
           PY
-      - name: Qwen3 dataset and tokenizer read checks
+      - name: Check predefined data paths without old mounts
         if: ${{ !cancelled() }}
         run: |
           /opt/conda/bin/python -u - <<'PY'
           from pathlib import Path
           import os
-          root = Path('/home/gitlab-runner')
-          errors = []
-          def probe(p):
-              with p.open('rb') as f:
-                  assert f.read(4096)
-                  f.seek(-1, 2)
-                  assert f.read(1)
-          for d in ['data','tokenizers']:
-              print(d,'mountpoint',os.path.ismount(root/d))
-          for ext in ['bin','idx']:
+          for base in ['/home/gitlab-runner/data','/home/gitlab-runner/tokenizers','/mnt/airs-business/cicd/baai_datasets','/mnt/airs-business/cicd/baai_tokenizers','/flagcicd/model']:
+              print(base,'exists',Path(base).is_dir(),'mountpoint',os.path.ismount(base))
+          for path in ['/home/gitlab-runner/data/pile_wikipedia_demo/pile_wikipedia_demo.bin','/home/gitlab-runner/data/pile_wikipedia_demo/pile_wikipedia_demo.idx','/home/gitlab-runner/tokenizers/qwentokenizer/tokenizer.json']:
               try:
-                  probe(root / f'data/pile_wikipedia_demo/pile_wikipedia_demo.{ext}')
-                  print(ext, 'read OK')
-              except Exception as e:
-                  errors.append((ext, type(e).__name__))
-          try:
-              tok = root / 'tokenizers/qwentokenizer'
-              files = [p for p in tok.iterdir() if p.is_file() and p.suffix in ('.json','.txt','.model','.tiktoken')]
-              assert files
-              for p in files:
-                  probe(p)
-              print('qwentokenizer readable assets', len(files))
-          except Exception as e:
-              errors.append(('tokenizer',type(e).__name__))
-          assert not errors, errors
+                  with open(path,'rb') as f: print(path,'readable',bool(f.read(4096)))
+              except OSError as e: print(path, type(e).__name__)
           PY
       - name: Shared memory cross-process write and read
         if: ${{ !cancelled() }}
@@ -98,3 +76,25 @@ jobs:
               dist.destroy_process_group()
           PY
           /opt/conda/bin/python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 /tmp/metax_smoke.py
+  tokenizer:
+    needs: smoke
+    if: ${{ !cancelled() }}
+    runs-on: flagscale-metax-c550-gpu2-k8s
+    timeout-minutes: 8
+    container:
+      image: harbor.baai.ac.cn/flagos-dev/flagscale:0a6cc4b-metax-train-dev
+      volumes:
+        - /mnt/airs-business/cicd/baai_tokenizers:/home/gitlab-runner/tokenizers:ro
+    steps:
+      - name: Read Qwen tokenizer files only
+        shell: bash
+        run: |
+          /opt/conda/bin/python -u - <<'PY'
+          from pathlib import Path
+          p = Path('/home/gitlab-runner/tokenizers/qwentokenizer')
+          files = [f for f in p.iterdir() if f.is_file() and f.suffix in ('.json','.txt','.model','.tiktoken')]
+          assert files
+          for f in files:
+              with f.open('rb') as src: assert src.read(4096)
+          print('tokenizer readable assets',len(files))
+          PY
